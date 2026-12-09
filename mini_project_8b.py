@@ -1,9 +1,74 @@
 import csv
 import datetime
 import statistics
+import json
+import os
 
 # Nama file CSV default
 FILE_CSV = "iheq5zumsgcil03ixtjf.csv"
+
+# File penyimpanan akun + riwayat (dipakai bersama oleh semua terminal)
+FILE_AKUN = "data_akun.json"
+
+# Daftar nama bulan untuk konversi bulan <-> angka
+NAMA_BULAN = [
+    "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+]
+ALIAS_BULAN = {
+    "jan": 1, "january": 1, "januari": 1,
+    "feb": 2, "february": 2, "februari": 2, "pebruari": 2,
+    "mar": 3, "march": 3, "maret": 3,
+    "apr": 4, "april": 4,
+    "mei": 5, "may": 5,
+    "jun": 6, "june": 6, "juni": 6,
+    "jul": 7, "july": 7, "juli": 7,
+    "agu": 8, "agt": 8, "aug": 8, "august": 8, "agustus": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "okt": 10, "oct": 10, "october": 10, "oktober": 10,
+    "nov": 11, "november": 11, "nopember": 11,
+    "des": 12, "dec": 12, "december": 12, "desember": 12,
+}
+
+
+def bulan_ke_angka(teks):
+    """Ubah teks bulan (angka / nama Indonesia / Inggris / singkatan) menjadi 1-12. None jika tidak dikenali."""
+    t = str(teks).strip().lower().rstrip(".")
+    if t.isdigit():
+        n = int(t)
+        return n if 1 <= n <= 12 else None
+    return ALIAS_BULAN.get(t)
+
+
+def hitung_bulan_target(tahun_akhir, bulan_akhir, bulan_ke):
+    """Dari bulan & tahun data terakhir, geser sejauh bulan_ke -> (nomor bulan, tahun)."""
+    total = tahun_akhir * 12 + (bulan_akhir - 1) + bulan_ke
+    return total % 12 + 1, total // 12
+
+
+def baca_semua_akun():
+    """Baca file akun terbaru dari disk (selalu fresh agar sinkron antar terminal)."""
+    akun = {}
+    try:
+        with open(FILE_AKUN, mode="r", encoding="utf-8") as f:
+            akun = json.load(f)
+        if not isinstance(akun, dict):
+            akun = {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        akun = {}
+    if "admin" not in akun:
+        akun["admin"] = {"sandi": "1234", "peran": "Pengelola", "riwayat": []}
+    for data in akun.values():
+        data.setdefault("riwayat", [])
+    return akun
+
+
+def simpan_semua_akun(akun):
+    """Simpan akun secara aman (tulis file sementara lalu ganti)."""
+    sementara = FILE_AKUN + ".tmp"
+    with open(sementara, mode="w", encoding="utf-8") as f:
+        json.dump(akun, f, ensure_ascii=False, indent=2)
+    os.replace(sementara, FILE_AKUN)
 
 
 # Fungsi penyaring data
@@ -20,6 +85,10 @@ def validasi(nama_file):
                     penumpang_str = str(row["Penumpang"]).strip()
 
                     if not tahun_str or not bulan_str or not penumpang_str:
+                        data_inv += 1
+                        continue
+
+                    if bulan_ke_angka(bulan_str) is None:
                         data_inv += 1
                         continue
 
@@ -51,26 +120,6 @@ def kategori_permintaan(jumlah, rata_rata):
         return "Tinggi"
 
 
-def peringatan_kuota_error(aktual, rata_rata, kategori, persen_error):
-    if persen_error >= 25.0:
-        tingkat = "SANGAT GENTING"
-    elif persen_error >= 10.0:
-        tingkat = "GENTING"
-    elif persen_error > 0.0:
-        tingkat = "WASPADA"
-    else:
-        tingkat = "OPTIMAL (0%)"
-
-    if kategori == "Tinggi" or aktual > rata_rata * 1.15:
-        aksi = "maka harus tambah kursi untuk mengantisipasi lonjakan penumpang"
-    elif kategori == "Rendah" or aktual < rata_rata * 0.75:
-        aksi = "maka sesuaikan/kurangi kuota kursi agar tidak terjadi kelebihan kapasitas"
-    else:
-        aksi = "maka pertahankan kuota kursi reguler"
-
-    return f"Peringatan [{tingkat}, error {persen_error:.2f}%]: berdasarkan persentase error, {aksi}."
-
-
 # Fungsi proses regresi, peramalan bulan ke-X, dan evaluasi error
 def hitung_regresi(x_data, y_data):
     mean_x = statistics.mean(x_data)
@@ -96,116 +145,20 @@ def ramalkan_bulan_ke(data_valid, bulan_ke):
     prediksi = a + b * periode_target
     kategori = kategori_permintaan(prediksi, mean_y)
 
+    # Tambahan: nama bulan & tahun target berdasarkan data terakhir pada CSV
+    bulan_target = None
+    tahun_target = None
+    bulan_akhir = bulan_ke_angka(data_valid[-1]["Bulan"])
+    if bulan_akhir:
+        bulan_target, tahun_target = hitung_bulan_target(data_valid[-1]["Tahun"], bulan_akhir, bulan_ke)
+
     return {
         "bulan_ke": bulan_ke,
         "periode_target": int(periode_target),
         "prediksi": prediksi,
         "kategori": kategori,
-    }
-
-
-def evaluasi_error_regresi(y_data, a, b):
-    prediksi_list = []
-    selisih_list = []
-    abs_pe_list = []
-    persen_error_list = []
-
-    for i in range(len(y_data)):
-        periode = float(i + 1)
-        aktual = y_data[i]
-        pred = a + b * periode
-        selisih = aktual - pred
-        abs_pe = (abs(selisih) / aktual) if aktual != 0 else 0.0
-        persen_error = abs_pe * 100.0
-
-        prediksi_list.append(pred)
-        selisih_list.append(selisih)
-        abs_pe_list.append(abs_pe)
-        persen_error_list.append(persen_error)
-
-    rata_persen_error = statistics.mean(persen_error_list) if persen_error_list else 0.0
-    rata_abs_pe = statistics.mean(abs_pe_list) if abs_pe_list else 0.0
-
-    return prediksi_list, selisih_list, abs_pe_list, persen_error_list, rata_persen_error, rata_abs_pe
-
-
-def proses_evaluasi_dan_output(data_valid, data_invalid):
-    x_data = [float(i + 1) for i in range(len(data_valid))]
-    y_data = [float(item["Penumpang"]) for item in data_valid]
-
-    if not y_data:
-        print("Tidak ada data valid untuk diproses.")
-        return None
-
-    _, mean_y, a, b = hitung_regresi(x_data, y_data)
-    (
-        pred_regresi,
-        selisih_list,
-        abs_pe_list,
-        persen_error_list,
-        rata_persen_error,
-        rata_abs_pe,
-    ) = evaluasi_error_regresi(y_data, a, b)
-
-    tabel_evaluasi = []
-    for i in range(len(data_valid)):
-        aktual = y_data[i]
-        reg_val = pred_regresi[i]
-        selisih_reg = selisih_list[i]
-        abs_pe_val = abs_pe_list[i]
-        persen_err = persen_error_list[i]
-        kategori = kategori_permintaan(aktual, mean_y)
-        peringatan = peringatan_kuota_error(aktual, mean_y, kategori, persen_err)
-
-        tabel_evaluasi.append({
-            "periode": i + 1,
-            "tahun": data_valid[i]["Tahun"],
-            "bulan": data_valid[i]["Bulan"],
-            "aktual": aktual,
-            "regresi": reg_val,
-            "selisih_reg": selisih_reg,
-            "persen_error": persen_err,
-            "abs_pe": abs_pe_val,
-            "kategori": kategori,
-            "peringatan": peringatan,
-        })
-
-    print("\nTABEL EVALUASI ERROR")
-    print("Periode | Tahun | Bulan | Aktual     | Regresi    | Selisih Reg | % Error  | |PE|     | Kategori")
-    print("-" * 105)
-    for row in tabel_evaluasi:
-        print(
-            f"{row['periode']:<7} | {row['tahun']:<5} | {row['bulan']:<5} | "
-            f"{row['aktual']:>10,.0f} | {row['regresi']:>10,.2f} | "
-            f"{row['selisih_reg']:>+11,.2f} | {row['persen_error']:>7.2f}% | "
-            f"{row['abs_pe']:>8.4f} | {row['kategori']:<8}"
-        )
-
-    print("\nPENJELASAN & SARAN KATEGORI PERMINTAAN:")
-    print("- Tinggi (> 1,15 x rata-rata): Jumlah penumpang berada di atas batas atas rata-rata (lonjakan permintaan); perlu evaluasi ketersediaan kursi atau jadwal layanan agar kapasitas tetap mencukupi.")
-    print("- Sedang (0,75 x s.d. 1,15 x rata-rata): Jumlah penumpang berada pada rentang normal di sekitar rata-rata; kondisi permintaan relatif stabil sehingga layanan dapat berjalan normal.")
-    print("- Rendah (< 0,75 x rata-rata): Jumlah penumpang berada di bawah batas bawah rata-rata (penurunan permintaan); perlu peninjauan kapasitas operasional serta faktor penyebab penurunan penumpang.")
-
-    print("\nRINGKASAN EVALUASI ERROR REGRESI")
-    print(f"Data Valid: {len(data_valid)} | Data Invalid: {data_invalid} | Mean Penumpang: {mean_y:,.2f}")
-    print(f"Persamaan Regresi: Y = {a:,.4f} + ({b:,.4f})X")
-    print(f"Rata-rata Persentase Error: {rata_persen_error:.2f}% | Rata-rata |PE|: {rata_abs_pe:.4f}")
-
-    kesimpulan = (
-        f"Hasil evaluasi regresi menghasilkan rata-rata |PE| sebesar {rata_abs_pe:.4f} "
-        f"dengan rata-rata persentase error {rata_persen_error:.2f}%. Semakin mendekati 0%, "
-        f"akurasi semakin baik; semakin tinggi persentase error, semakin genting penyesuaian "
-        f"kuota kursi sesuai kategori permintaan."
-    )
-
-    print("\nKESIMPULAN DAN SARAN KUOTA PENUMPANG:")
-    print(kesimpulan)
-
-    return {
-        "tabel": tabel_evaluasi,
-        "rata_persen_error": rata_persen_error,
-        "rata_abs_pe": rata_abs_pe,
-        "kesimpulan": kesimpulan,
+        "bulan_target": bulan_target,
+        "tahun_target": tahun_target,
     }
 
 
@@ -213,22 +166,33 @@ def proses_evaluasi_dan_output(data_valid, data_invalid):
 class AplikasiFluktasiPenumpang:
     def __init__(self, nama_file):
         self.nama_file = nama_file
-        self.akun = {
-            "admin": {"sandi": "1234", "peran": "Pengelola"},
-        }
+        # Akun & riwayat disimpan di file (FILE_AKUN), bukan di memori terminal
+        self.akun = baca_semua_akun()
+        simpan_semua_akun(self.akun)
         self.pengguna_aktif = ""
         self.peran_aktif = ""
-        self.riwayat_penggunaan = []
+
+    @property
+    def riwayat_penggunaan(self):
+        # Riwayat hanya milik akun yang sedang login (berdasarkan username)
+        akun = baca_semua_akun()
+        return akun.get(self.pengguna_aktif, {}).get("riwayat", [])
 
     def catat_riwayat(self, aktivitas, detail=""):
         waktu = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.riwayat_penggunaan.append({
+        # Baca ulang dari file agar tidak menimpa perubahan dari terminal lain
+        akun = baca_semua_akun()
+        if self.pengguna_aktif not in akun:
+            return
+        akun[self.pengguna_aktif]["riwayat"].append({
             "waktu": waktu,
-            "pengguna": self.pengguna_aktif or "Anonim",
+            "pengguna": self.pengguna_aktif,
             "peran": self.peran_aktif or "-",
             "aktivitas": aktivitas,
             "detail": detail,
         })
+        simpan_semua_akun(akun)
+        self.akun = akun
 
     def registrasi_atau_login(self):
         while True:
@@ -242,12 +206,14 @@ class AplikasiFluktasiPenumpang:
                 sandi_baru = input("Password baru: ").strip()
                 peran_baru = input("Peran: ").strip()
 
+                self.akun = baca_semua_akun()
                 if user_baru == "" or sandi_baru == "":
                     print("Username dan password tidak boleh kosong.")
                 elif user_baru in self.akun:
                     print("Username sudah terdaftar.")
                 else:
-                    self.akun[user_baru] = {"sandi": sandi_baru, "peran": peran_baru}
+                    self.akun[user_baru] = {"sandi": sandi_baru, "peran": peran_baru, "riwayat": []}
+                    simpan_semua_akun(self.akun)
                     self.pengguna_aktif = user_baru
                     self.peran_aktif = peran_baru
                     self.catat_riwayat("Registrasi", f"Akun '{user_baru}' ({peran_baru})")
@@ -258,6 +224,7 @@ class AplikasiFluktasiPenumpang:
                 user = input("Username: ").strip()
                 sandi = input("Password: ").strip()
 
+                self.akun = baca_semua_akun()
                 if user in self.akun and self.akun[user]["sandi"] == sandi:
                     self.pengguna_aktif = user
                     self.peran_aktif = self.akun[user]["peran"]
@@ -270,39 +237,54 @@ class AplikasiFluktasiPenumpang:
             else:
                 print("Pilihan tidak valid.")
 
-    def jalankan_evaluasi(self):
-        data_v, data_inv = validasi(self.nama_file)
-        hasil = proses_evaluasi_dan_output(data_v, data_inv)
-        if hasil:
-            self.catat_riwayat(
-                "Evaluasi Error dan Kuota",
-                f"Rata-rata |PE|: {hasil['rata_abs_pe']:.4f} | Rata-rata % Error: {hasil['rata_persen_error']:.2f}%",
-            )
-
     def ramalkan_bulan(self):
         print("\nPERAMALAN JUMLAH PENUMPANG BULAN")
-        try:
-            bulan_ke = int(input("Masukkan bulan ke berapa setelah data terakhir (misal 1 = bulan depan): ").strip())
-            if bulan_ke <= 0:
-                print("Angka bulan harus lebih besar dari 0.")
-                return
-        except ValueError:
-            print("Input harus berupa angka bulat.")
+        data_v, _ = validasi(self.nama_file)
+        if not data_v:
+            print("Tidak ada data valid untuk meramalkan.")
             return
 
-        data_v, _ = validasi(self.nama_file)
+        masukan = input(
+            "Masukkan bulan ke berapa setelah data terakhir (misal 1 = bulan depan)\n"
+            "atau ketik bulan & tahun (misal: April 2026): "
+        ).strip()
+
+        bulan_ke = None
+        if masukan.isdigit():
+            bulan_ke = int(masukan)
+        else:
+            bagian = masukan.replace(",", " ").split()
+            if len(bagian) == 2 and bagian[1].isdigit() and bulan_ke_angka(bagian[0]):
+                bulan_akhir = bulan_ke_angka(data_v[-1]["Bulan"])
+                if not bulan_akhir:
+                    print("Format bulan pada data CSV tidak dikenali, gunakan input angka bulan ke-X.")
+                    return
+                bulan_ke = (int(bagian[1]) * 12 + bulan_ke_angka(bagian[0])) - (data_v[-1]["Tahun"] * 12 + bulan_akhir)
+            else:
+                print("Input harus berupa angka bulat atau format 'Bulan Tahun' (misal: April 2026).")
+                return
+
+        if bulan_ke <= 0:
+            print("Bulan yang diramalkan harus setelah data terakhir pada CSV "
+                  f"({data_v[-1]['Bulan']} {data_v[-1]['Tahun']}).")
+            return
+
         hasil = ramalkan_bulan_ke(data_v, bulan_ke)
         if not hasil:
             print("Tidak ada data valid untuk meramalkan.")
             return
 
         print(f"Periode ke-{hasil['periode_target']} (Bulan ke-{hasil['bulan_ke']} ke depan)")
+        if hasil["bulan_target"]:
+            print(f"Bulan & Tahun       : {NAMA_BULAN[hasil['bulan_target'] - 1]} {hasil['tahun_target']}")
         print(f"Perkiraan Penumpang : {hasil['prediksi']:,.2f}")
         print(f"Kategori Permintaan : {hasil['kategori']}")
 
         self.catat_riwayat(
             "Peramalan Bulan",
-            f"Bulan ke-{hasil['bulan_ke']} (Per {hasil['periode_target']}) -> {hasil['prediksi']:,.2f} ({hasil['kategori']})",
+            f"Bulan ke-{hasil['bulan_ke']} (Per {hasil['periode_target']})"
+            + (f" [{NAMA_BULAN[hasil['bulan_target'] - 1]} {hasil['tahun_target']}]" if hasil["bulan_target"] else "")
+            + f" -> {hasil['prediksi']:,.2f} ({hasil['kategori']})",
         )
 
     def tampilkan_riwayat_penggunaan(self):
@@ -325,18 +307,15 @@ class AplikasiFluktasiPenumpang:
 
             while True:
                 print("\n-- MENU UTAMA --")
-                print("1. Jalankan Evaluasi Error Regresi")
-                print("2. Lihat Riwayat Penggunaan")
-                print("3. Ramalkan Jumlah Penumpang Bulan Ke-X")
+                print("1. Riwayat Penggunaan")
+                print("2. Peramalan Jumlah Penumpang")
                 print("0. Keluar")
-                pilihan = input("Pilih menu (0/1/2/3): ").strip()
+                pilihan = input("Pilih menu (0/1/2): ").strip()
 
                 if pilihan == "1":
-                    self.jalankan_evaluasi()
-                elif pilihan == "2":
                     self.catat_riwayat("Lihat Riwayat", "Membuka daftar riwayat penggunaan")
                     self.tampilkan_riwayat_penggunaan()
-                elif pilihan == "3":
+                elif pilihan == "2":
                     self.ramalkan_bulan()
                 elif pilihan == "0":
                     self.catat_riwayat("Logout / Keluar Sesi", f"Keluar dari akun '{self.pengguna_aktif}'")
